@@ -13,11 +13,11 @@ DeepSeek Harness 的一键提交插件：在输入栏工具行左侧加一个「
 
 ## 设计取舍
 
-插件本身只有两个文件、约 250 行，**不跑 git、不调模型、不带技能**：
+插件本身只有两个文件、约 220 行，**不跑 git、不调模型、不带技能**：
 
 - 判断仓库类型、读 diff、写提交信息、提交与推送，都交给当前会话的 Agent —— 它本来就有这些工具、审批链路和对话上下文，插件重复实现只会更差。
-- 按钮只走 Host 的 `sessionController.prompt`（`mode: "queue"`，不打断正在跑的那一轮）代替用户发一条自包含中文指令，所以在对话里看起来就像你自己打了一段话。
-- 万一宿主没暴露 `session.prompt`，会退化成把指令填进输入框（提示「已填入」），功能不丢。
+- 按钮走输入栏自己公开的动作面 `inputActions`：`setDraft(指令)` 之后立刻 `submit()`。`submit()` 就是「按回车」，命令裁定、提交事务、默认出站（requestId、时区、失败重试、错误提示）全在宿主内部完成，插件不必自己拼 `session/prompt` 请求体。所以在对话里看起来就像你自己打了一段话。
+- 草稿里已经有你自己写的内容时，不覆盖也不擅自代发，只把指令追加进去（提示「已填入」，按回车发送）。
 - 槽位注册失败一律就地吞掉：客户端插件 `apply` 抛错会让 entry 变 `failed`，桌面端会直接打不开。
 
 ## 安装
@@ -37,7 +37,7 @@ dsh plugin --profile desktop install .
 ## 开发
 
 ```bash
-node test/offline-regression.mjs   # 离线回归：槽位落座、指令内容、连点防抖、降级路径等
+node test/offline-regression.mjs   # 离线回归：槽位落座、指令内容、有草稿时的行为、失败提示等
 ```
 
 `test/harness.mjs` 是纯桩环境：用 `__ModuleLoader__` 载入 `lib/client.js`，配一个真 hook 语义的 React 桩与 slots 桩，因此不需要起宿主也能跑。

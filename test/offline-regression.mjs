@@ -1,4 +1,4 @@
-// dsh-commit 离线回归：list 槽位落座 + 点击代发指令 + 降级填草稿 + 失败提示。
+// dsh-commit 离线回归：list 槽位落座 + 点击把指令交给输入栏并提交 + 失败可见。
 //
 // 跑法：node test/offline-regression.mjs
 import path from "node:path";
@@ -8,9 +8,6 @@ import { createChecker, createSlotsCore, loadClientPlugin, makeSlots, mount } fr
 const here = path.dirname(fileURLToPath(import.meta.url));
 const plugin = loadClientPlugin(path.join(here, "..", "lib", "client.js"));
 const { check, report } = createChecker();
-
-/** 让 promise 链结算。 */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** 只声明本插件要用的那一个 list 槽位。 */
 function declareComposerLeft(core) {
@@ -25,42 +22,32 @@ function declareComposerLeft(core) {
 /**
  * 造一个可交互的夹具。
  *
- * @param promptImpl - remote.session.prompt 的实现；传 null 表示宿主没暴露该 API
- *   （`ctx.remote` 里没有 session.prompt），用于验证降级填草稿。
+ * @param draft - 点击前输入框里的草稿，默认空。
+ * @param inputActions - 自定义的输入栏动作面；传 null 表示宿主没提供（验证失败提示）。
  */
-function mountButton({ promptImpl = async () => ({ accepted: true }), inputActions, sessionId = "session-1", locked = false } = {}) {
+function mountButton({ draft = "", inputActions, sessionId = "session-1", locked = false } = {}) {
   const core = createSlotsCore();
   declareComposerLeft(core);
-  const calls = [];
-  const drafts = [];
+  const written = [];
+  const submitted = [];
   const ctx = { slots: makeSlots(core) };
-  if (promptImpl === null) {
-    /* 宿主没暴露 session.prompt：remote 门面存在但没有 session 命名空间。 */
-    ctx.remote = {};
-  } else {
-    ctx.remote = {
-      session: {
-        prompt: async (request, signal) => {
-          calls.push({ request, signal });
-          return promptImpl(request);
-        }
-      }
-    };
-  }
   plugin.apply(ctx);
 
   const entry = core.entries("conversation.input.left")[0];
   const actions = inputActions === undefined
-    ? { setDraft: (text) => { drafts.push(text); } }
+    ? {
+      setDraft: (text) => { written.push(text); },
+      submit: () => { submitted.push(written[written.length - 1]); }
+    }
     : inputActions;
   const props = () => ({
     sessionId,
     locked,
-    useInput: (selector) => selector({ draft: "已有草稿" }),
+    useInput: (selector) => selector({ draft }),
     inputActions: actions
   });
 
-  let fixture = mount(plugin.react, entry.component, props());
+  const fixture = mount(plugin.react, entry.component, props());
   const button = () => fixture.element.children[0];
   /* 徽标是条件渲染的兄弟节点（失败徽标在前、已填入在后），按 role=status 找。 */
   const badge = () => {
@@ -72,15 +59,14 @@ function mountButton({ promptImpl = async () => ({ accepted: true }), inputActio
   return {
     core,
     entry,
-    get calls() { return calls; },
-    get drafts() { return drafts; },
+    get written() { return written; },
+    get submitted() { return submitted; },
     get disabled() { return button().props.disabled === true; },
     get label() { return button().children[1].children[0]; },
     get title() { return button().props.title; },
     get badge() { return badge(); },
-    async click() {
+    click() {
       button().props.onClick();
-      await settle();
       fixture.setProps({});
     },
     rerender() { fixture.setProps({}); }
@@ -90,7 +76,7 @@ function mountButton({ promptImpl = async () => ({ accepted: true }), inputActio
 // ── 1. 依赖面 ──
 {
   console.log("\n1. 依赖面");
-  check("inject = [slots, remote]", JSON.stringify(plugin.inject) === JSON.stringify(["slots", "remote"]));
+  check("inject = [slots]（不依赖 remote）", JSON.stringify(plugin.inject) === JSON.stringify(["slots"]));
 }
 
 // ── 2. 落在输入栏左侧的 list 槽位 ──
@@ -103,7 +89,7 @@ function mountButton({ promptImpl = async () => ({ accepted: true }), inputActio
   check("kind 是 list（不是影子替换）", fixture.core.spec("conversation.input.left").kind === "list");
   check("两次 apply 不会抛错（重复挂载安全）", (() => {
     try {
-      plugin.apply({ slots: makeSlots(createSlotsCore()), remote: {} });
+      plugin.apply({ slots: makeSlots(createSlotsCore()) });
       return true;
     } catch (error) {
       return false;
@@ -112,33 +98,26 @@ function mountButton({ promptImpl = async () => ({ accepted: true }), inputActio
   check("样式已注入", plugin.__styleText().includes(".dsc-btn"));
 }
 
-// ── 3. 点击 = 代替用户发一条指令 ──
+// ── 3. 空草稿时：填入 → 提交（等价于按回车） ──
 {
-  console.log("\n3. 点击发送指令");
+  console.log("\n3. 点击 = 填入并提交");
   const fixture = mountButton();
   check("初始可点击", fixture.disabled === false);
   check("按钮文案 = 提交", fixture.label === "提交");
-  await fixture.click();
-  check("调用了 session.prompt 一次", fixture.calls.length === 1);
-
-  const { request, signal } = fixture.calls[0] || {};
-  check("request.sessionId = 当前会话", request?.sessionId === "session-1");
-  check("request.mode = queue（不打断正在跑的那一轮）", request?.mode === "queue");
-  check("requestId 非空", typeof request?.requestId === "string" && request.requestId.length > 8);
-  check("content 是单段 text", Array.isArray(request?.content) && request.content.length === 1
-    && request.content[0].type === "text" && typeof request.content[0].text === "string");
-  check("传了 AbortSignal", signal !== undefined);
-  check("clientTimeZone 是 IANA 字符串（有 Intl 时）", request?.clientTimeZone === undefined
-    || typeof request.clientTimeZone === "string");
-  check("发送后不再显示失败/已填入", fixture.badge === null);
+  fixture.click();
+  check("setDraft 调用了一次", fixture.written.length === 1);
+  check("submit 调用了一次", fixture.submitted.length === 1);
+  check("提交的正是刚填进去的指令", fixture.submitted[0] === fixture.written[0]);
+  check("成功时不显示任何徽标", fixture.badge === null);
+  check("title 是功能说明", String(fixture.title).includes("提交"));
 }
 
 // ── 4. 指令内容覆盖全部约定 ──
 {
   console.log("\n4. 指令内容");
   const fixture = mountButton();
-  await fixture.click();
-  const text = fixture.calls[0]?.request.content[0].text ?? "";
+  fixture.click();
+  const text = fixture.written[0] ?? "";
   const must = [
     ["先探测 Git", "git rev-parse --is-inside-work-tree"],
     ["再探测 SVN", "svn info"],
@@ -164,57 +143,64 @@ function mountButton({ promptImpl = async () => ({ accepted: true }), inputActio
   check("指令里不含占位符残留", !/TODO|<[a-z-]+>/.test(text.replace("<当前分支名>", "")));
 }
 
-// ── 5. 连点不重复发送 / 忙碌态 ──
+// ── 5. 草稿里有内容时不覆盖、不代发 ──
 {
-  console.log("\n5. 连点防抖");
-  let release;
-  const fixture = mountButton({ promptImpl: () => new Promise((resolve) => { release = resolve; }) });
-  await fixture.click();
-  check("忙碌时按钮禁用", fixture.disabled === true);
-  check("忙碌时文案 = 提交中", fixture.label === "提交中");
-  await fixture.click();
-  await fixture.click();
-  check("忙碌期间再点不会重复发送", fixture.calls.length === 1);
-  release({ accepted: true });
-  await settle();
-  await settle();
-  fixture.rerender();
-  check("发送完成后恢复可点击", fixture.disabled === false);
-  check("发送完成后文案回到 提交", fixture.label === "提交");
-}
-
-// ── 6. 每次请求的 requestId 都不同 ──
-{
-  console.log("\n6. requestId 唯一");
-  const fixture = mountButton();
-  await fixture.click();
-  await fixture.click();
-  const ids = fixture.calls.map((call) => call.request.requestId);
-  check("两次点击都发送了", ids.length === 2);
-  check("requestId 不重复", ids[0] !== ids[1]);
-}
-
-// ── 7. 失败要看得见 ──
-{
-  console.log("\n7. 失败提示");
-  const fixture = mountButton({ promptImpl: async () => { throw new Error("agent-busy"); } });
-  await fixture.click();
-  check("显示「失败」徽标", fixture.badge === "失败");
-  check("title 带真实错误", String(fixture.title).includes("agent-busy"));
-  check("失败后按钮仍可再试", fixture.disabled === false);
-}
-
-// ── 8. 宿主没暴露 session.prompt 时降级填草稿 ──
-{
-  console.log("\n8. 降级填草稿");
-  const fixture = mountButton({ promptImpl: null });
-  await fixture.click();
-  check("没有发任何 prompt", fixture.calls.length === 0);
-  check("setDraft 被调用", fixture.drafts.length === 1);
-  const filled = fixture.drafts[0] ?? "";
-  check("保留原草稿并追加指令", filled.startsWith("已有草稿") && filled.includes("一键提交"));
+  console.log("\n5. 有草稿时的行为");
+  const fixture = mountButton({ draft: "我自己写了一半的话" });
+  fixture.click();
+  check("setDraft 调用了一次", fixture.written.length === 1);
+  check("原草稿保留在最前面", String(fixture.written[0]).startsWith("我自己写了一半的话"));
+  check("指令被追加进去", String(fixture.written[0]).includes("一键提交"));
+  check("没有代为提交", fixture.submitted.length === 0);
   check("显示「已填入」提示", fixture.badge === "已填入");
   check("title 提示按回车发送", String(fixture.title).includes("按回车发送"));
+}
+
+// ── 6. 连点不会重复提交 ──
+{
+  console.log("\n6. 连点");
+  const fixture = mountButton();
+  fixture.click();
+  fixture.click();
+  check("每点一次提交一次（无内部状态卡顿）", fixture.submitted.length === 2);
+  check("每次提交的内容都是完整指令", fixture.written.every((text) => String(text).includes("一键提交")));
+}
+
+// ── 7. 输入栏没给动作面时失败可见 ──
+{
+  console.log("\n7. 失败提示");
+  const missing = mountButton({ inputActions: null });
+  missing.click();
+  check("显示「失败」徽标", missing.badge === "失败");
+  check("title 带真实原因", String(missing.title).includes("inputActions"));
+  check("没有发出任何提交", missing.submitted.length === 0);
+  check("失败后按钮仍可再试", missing.disabled === false);
+
+  const noSubmit = mountButton({ inputActions: { setDraft: () => {} } });
+  noSubmit.click();
+  check("缺 submit 时也报失败", noSubmit.badge === "失败");
+  check("缺 submit 时 title 说明原因", String(noSubmit.title).includes("submit"));
+}
+
+// ── 8. setDraft/submit 抛错时不炸掉 UI ──
+{
+  console.log("\n8. 动作面抛错");
+  const fixture = mountButton({
+    inputActions: {
+      setDraft: () => { throw new Error("editor is read-only"); },
+      submit: () => {}
+    }
+  });
+  check("点击不抛异常", (() => {
+    try {
+      fixture.click();
+      return true;
+    } catch (error) {
+      return false;
+    }
+  })());
+  check("错误显示在徽标上", fixture.badge === "失败");
+  check("title 带异常信息", String(fixture.title).includes("read-only"));
 }
 
 // ── 9. 没有会话 / 被锁定时不可点 ──
@@ -222,13 +208,13 @@ function mountButton({ promptImpl = async () => ({ accepted: true }), inputActio
   console.log("\n9. 不可点状态");
   const noSession = mountButton({ sessionId: null });
   check("没有 sessionId 时禁用", noSession.disabled === true);
-  await noSession.click();
-  check("没有 sessionId 时点击不发请求", noSession.calls.length === 0);
+  noSession.click();
+  check("没有 sessionId 时点击不写入草稿", noSession.written.length === 0);
 
   const locked = mountButton({ locked: true });
   check("locked 时禁用", locked.disabled === true);
-  await locked.click();
-  check("locked 时点击不发请求", locked.calls.length === 0);
+  locked.click();
+  check("locked 时点击不写入草稿", locked.written.length === 0);
 }
 
 // ── 10. 宿主侧入口 ──

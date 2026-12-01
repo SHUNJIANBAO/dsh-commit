@@ -1,6 +1,6 @@
 {
   "name": "dsh-commit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "一键提交按钮：点击后代替你在当前会话发一条指令，由 Agent 识别 Git/SVN、总结当前改动、精简描述并提交推送。",
   "type": "module",
   "main": "lib/index.js",
