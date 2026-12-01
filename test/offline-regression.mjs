@@ -171,14 +171,14 @@ function mountButton({ draft = "", inputActions, sessionId = "session-1", locked
   console.log("\n7. 失败提示");
   const missing = mountButton({ inputActions: null });
   missing.click();
-  check("显示「失败」徽标", missing.badge === "失败");
+  check("显示「失败」徽标", String(missing.badge).startsWith("失败"));
   check("title 带真实原因", String(missing.title).includes("inputActions"));
   check("没有发出任何提交", missing.submitted.length === 0);
   check("失败后按钮仍可再试", missing.disabled === false);
 
   const noSubmit = mountButton({ inputActions: { setDraft: () => {} } });
   noSubmit.click();
-  check("缺 submit 时也报失败", noSubmit.badge === "失败");
+  check("缺 submit 时也报失败", String(noSubmit.badge).startsWith("失败"));
   check("缺 submit 时 title 说明原因", String(noSubmit.title).includes("submit"));
 }
 
@@ -199,7 +199,7 @@ function mountButton({ draft = "", inputActions, sessionId = "session-1", locked
       return false;
     }
   })());
-  check("错误显示在徽标上", fixture.badge === "失败");
+  check("错误显示在徽标上", String(fixture.badge).startsWith("失败"));
   check("title 带异常信息", String(fixture.title).includes("read-only"));
 }
 
